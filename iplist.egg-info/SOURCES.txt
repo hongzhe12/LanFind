@@ -1,0 +1,7 @@
+discover.py
+pyproject.toml
+iplist.egg-info/PKG-INFO
+iplist.egg-info/SOURCES.txt
+iplist.egg-info/dependency_links.txt
+iplist.egg-info/entry_points.txt
+iplist.egg-info/top_level.txt

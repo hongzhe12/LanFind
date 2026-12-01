@@ -1,0 +1,6 @@
+[project]
+name = "iplist"
+version = "1.0.0"
+
+[project.scripts]
+iplist = "discover:main"
