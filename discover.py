@@ -58,8 +58,8 @@ def main():
                         json.dumps({**info, "announce": False}).encode(), (GROUP, PORT)
                     )
 
-                key = peer.get("fingerprint")
-                if key and peer.get("alias") and key not in devices:
+                key = (peer.get("alias"), addr[0])
+                if key[0] and key not in devices:
                     devices[key] = addr[0]
                     print(f"{peer['alias']:<20} {addr[0]}")
 
