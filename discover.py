@@ -34,6 +34,9 @@ def main():
             s.connect(("223.5.5.5", 80))
             local_ip = s.getsockname()[0]
         sock.setsockopt(
+            socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local_ip)
+        )
+        sock.setsockopt(
             socket.IPPROTO_IP,
             socket.IP_ADD_MEMBERSHIP,
             socket.inet_aton(GROUP) + socket.inet_aton(local_ip),
