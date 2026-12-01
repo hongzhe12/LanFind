@@ -30,10 +30,13 @@ def main():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("", PORT))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("223.5.5.5", 80))
+            local_ip = s.getsockname()[0]
         sock.setsockopt(
             socket.IPPROTO_IP,
             socket.IP_ADD_MEMBERSHIP,
-            socket.inet_aton(GROUP) + socket.inet_aton("0.0.0.0"),
+            socket.inet_aton(GROUP) + socket.inet_aton(local_ip),
         )
         sock.settimeout(1)
 
