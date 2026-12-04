@@ -43,6 +43,7 @@ LEGACY_BLOCK_BEGIN = "# BEGIN LAN-DISCOVERY MANAGED"
 LEGACY_BLOCK_END = "# END LAN-DISCOVERY MANAGED"
 EXPIRE_SECONDS = 5 * 60
 NETWORK_CHECK_SECONDS = 10
+NETWORK_RETRY_SECONDS = 3
 PERSISTED_PREFIX = "persisted:"
 
 
@@ -185,6 +186,44 @@ def local_ip():
         return sock.getsockname()[0]
 
 
+def open_socket():
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    except OSError as error:
+        raise ConnectionError(str(error)) from error
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("", PORT))
+        current_ip = local_ip()
+        if not current_ip or current_ip == "0.0.0.0":
+            raise OSError("没有可用的网络连接")
+        sock.setsockopt(
+            socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(current_ip)
+        )
+        sock.setsockopt(
+            socket.IPPROTO_IP,
+            socket.IP_ADD_MEMBERSHIP,
+            socket.inet_aton(GROUP) + socket.inet_aton(current_ip),
+        )
+        sock.settimeout(1)
+        return sock, current_ip
+    except OSError as error:
+        sock.close()
+        raise ConnectionError(str(error)) from error
+
+
+def expire_devices(devices):
+    expired = [
+        device_id
+        for device_id, device in devices.items()
+        if time.monotonic() - device["last_seen"] >= EXPIRE_SECONDS
+    ]
+    for device_id in expired:
+        print(f"已过期：{devices[device_id]['hostname']}")
+        del devices[device_id]
+    return bool(expired)
+
+
 def sync_hosts(devices):
     content = HOSTS_FILE.read_text(encoding="utf-8")
     begins = (BLOCK_BEGIN, LEGACY_BLOCK_BEGIN)
@@ -259,81 +298,95 @@ def run(name=None):
     devices = load_hosts_devices()
     signal.signal(signal.SIGTERM, stop)
 
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", PORT))
-            current_ip = local_ip()
-            sock.setsockopt(
-                socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(current_ip)
-            )
-            sock.setsockopt(
-                socket.IPPROTO_IP,
-                socket.IP_ADD_MEMBERSHIP,
-                socket.inet_aton(GROUP) + socket.inet_aton(current_ip),
-            )
-            sock.settimeout(1)
+    while True:
+        try:
+            sock, current_ip = open_socket()
+            with sock:
+                print(f"设备已启动：{alias}")
+                next_network_check = time.monotonic() + NETWORK_CHECK_SECONDS
 
-            print(f"设备已启动：{alias}")
-            next_network_check = time.monotonic() + NETWORK_CHECK_SECONDS
-
-            while True:
-                changed = False
-                try:
-                    data, addr = sock.recvfrom(65535)
-                    peer = json.loads(data.decode())
-                    peer_fingerprint = peer.get("fingerprint")
-
-                    if peer_fingerprint == fingerprint:
-                        pass
-                    elif isinstance(peer_fingerprint, str) and peer_fingerprint:
-                        if peer.get("announce") is True:
+                while True:
+                    changed = False
+                    try:
+                        data, addr = sock.recvfrom(65535)
+                    except socket.timeout:
+                        try:
                             sock.sendto(
-                                json.dumps({**info, "announce": False}).encode(),
+                                json.dumps({**info, "announce": True}).encode(),
                                 (GROUP, PORT),
                             )
+                        except OSError as error:
+                            raise ConnectionError(str(error)) from error
+                        data = None
+                    except OSError as error:
+                        raise ConnectionError(str(error)) from error
 
-                        result = update_device(
-                            devices,
-                            addr[0],
-                            peer.get("alias"),
-                            peer_fingerprint,
+                    if data is not None:
+                        try:
+                            peer = json.loads(data.decode())
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            peer = None
+                    else:
+                        peer = None
+
+                    if peer is not None:
+                        peer_fingerprint = peer.get("fingerprint")
+
+                        if peer_fingerprint == fingerprint:
+                            pass
+                        elif isinstance(peer_fingerprint, str) and peer_fingerprint:
+                            if peer.get("announce") is True:
+                                try:
+                                    sock.sendto(
+                                        json.dumps(
+                                            {**info, "announce": False}
+                                        ).encode(),
+                                        (GROUP, PORT),
+                                    )
+                                except OSError as error:
+                                    raise ConnectionError(str(error)) from error
+
+                            result = update_device(
+                                devices,
+                                addr[0],
+                                peer.get("alias"),
+                                peer_fingerprint,
+                            )
+                            if result:
+                                hostname, mapping_changed = result
+                                if mapping_changed:
+                                    changed = True
+                                    print(
+                                        f"{str(peer.get('alias') or 'device'):<20} "
+                                        f"{addr[0]} -> {hostname}"
+                                    )
+
+                    if time.monotonic() >= next_network_check:
+                        try:
+                            latest_ip = local_ip()
+                        except OSError as error:
+                            raise ConnectionError(str(error)) from error
+                        if latest_ip != current_ip:
+                            raise ConnectionError("网络地址已变化")
+                        next_network_check = (
+                            time.monotonic() + NETWORK_CHECK_SECONDS
                         )
-                        if result:
-                            hostname, mapping_changed = result
-                            if mapping_changed:
-                                changed = True
-                                print(
-                                    f"{str(peer.get('alias') or 'device'):<20} "
-                                    f"{addr[0]} -> {hostname}"
-                                )
 
-                except socket.timeout:
-                    sock.sendto(
-                        json.dumps({**info, "announce": True}).encode(), (GROUP, PORT)
-                    )
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
+                    if expire_devices(devices):
+                        changed = True
+                    if changed:
+                        sync_hosts(devices)
 
-                if time.monotonic() >= next_network_check:
-                    if local_ip() != current_ip:
-                        raise ConnectionError("网络已变化，等待服务重建监听")
-                    next_network_check = time.monotonic() + NETWORK_CHECK_SECONDS
-
-                expired = [
-                    device_id
-                    for device_id, device in devices.items()
-                    if time.monotonic() - device["last_seen"] >= EXPIRE_SECONDS
-                ]
-                for device_id in expired:
-                    print(f"已过期：{devices[device_id]['hostname']}")
-                    del devices[device_id]
-                    changed = True
-                if changed:
-                    sync_hosts(devices)
-
-    except KeyboardInterrupt:
-        pass
+        except ConnectionError as error:
+            print(f"网络不可用，{NETWORK_RETRY_SECONDS} 秒后重试：{error}", flush=True)
+            if expire_devices(devices):
+                sync_hosts(devices)
+            try:
+                time.sleep(NETWORK_RETRY_SECONDS)
+            except KeyboardInterrupt:
+                return
+        except KeyboardInterrupt:
+            return
 
 
 def main():
