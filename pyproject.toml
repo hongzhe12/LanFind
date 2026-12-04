@@ -1,6 +1,9 @@
 [project]
-name = "iplist"
+name = "mote"
 version = "1.0.0"
 
 [project.scripts]
-iplist = "discover:main"
+mote = "daemon:main"
+
+[tool.setuptools]
+py-modules = ["daemon", "discover"]
