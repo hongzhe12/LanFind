@@ -8,6 +8,7 @@ from pathlib import Path
 
 import discover
 
+IS_WINDOWS = sys.platform == "win32"
 LABEL = "com.hongzhe.mote"
 PYTHON = Path("/usr/bin/python3")
 INSTALL_DIR = Path("/usr/local/libexec/mote")
@@ -16,9 +17,9 @@ LOG_FILE = Path("/var/log/mote.log")
 SERVICE = f"system/{LABEL}"
 
 
-def require_root():
-    if os.geteuid() != 0:
-        raise SystemExit("请使用 sudo 运行")
+def require_admin():
+    if not discover.is_admin():
+        raise SystemExit("请以管理员身份运行")
 
 
 def launchctl(*args):
@@ -37,20 +38,7 @@ def is_loaded():
     return launchctl("print", SERVICE).returncode == 0
 
 
-def install():
-    require_root()
-    if not PYTHON.exists():
-        raise SystemExit(f"缺少 Python：{PYTHON}")
-
-    bootout()
-    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
-    for name in ("daemon.py", "discover.py"):
-        target = INSTALL_DIR / name
-        shutil.copyfile(Path(__file__).resolve().parent / name, target)
-        target.chmod(0o755)
-
-    LOG_FILE.touch()
-    LOG_FILE.chmod(0o644)
+def install_launchd():
     config = {
         "Label": LABEL,
         "ProgramArguments": [
@@ -73,11 +61,28 @@ def install():
     result = launchctl("bootstrap", "system", str(PLIST_FILE))
     if result.returncode:
         raise SystemExit(result.stderr.strip() or "服务启动失败")
+
+
+def install():
+    require_admin()
+    if not PYTHON.exists():
+        raise SystemExit(f"缺少 Python：{PYTHON}")
+
+    bootout()
+    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("daemon.py", "discover.py"):
+        target = INSTALL_DIR / name
+        shutil.copyfile(Path(__file__).resolve().parent / name, target)
+        target.chmod(0o755)
+
+    LOG_FILE.touch()
+    LOG_FILE.chmod(0o644)
+    install_launchd()
     print("Mote 已安装并启动")
 
 
 def start():
-    require_root()
+    require_admin()
     if not PLIST_FILE.exists():
         raise SystemExit("Mote 尚未安装")
     if is_loaded():
@@ -91,7 +96,7 @@ def start():
 
 
 def stop():
-    require_root()
+    require_admin()
     bootout()
     print("Mote 已停止")
 
@@ -117,7 +122,7 @@ def devices():
 
 
 def uninstall():
-    require_root()
+    require_admin()
     bootout()
     discover.sync_hosts({})
     for path in (
@@ -134,20 +139,23 @@ def uninstall():
 
 
 def main():
-    if sys.argv[1:2] == ["run"]:
-        discover.run()
-        return
-
     parser = argparse.ArgumentParser(prog="mote")
-    parser.add_argument(
-        "command",
-        nargs="?",
-        choices=("install", "start", "stop", "status", "devices", "uninstall"),
+    commands = ("run", "devices") if IS_WINDOWS else (
+        "run",
+        "install",
+        "start",
+        "stop",
+        "status",
+        "devices",
+        "uninstall",
     )
+    parser.add_argument("command", nargs="?", choices=commands)
     args = parser.parse_args()
     if args.command is None:
         parser.print_help()
         return
+    if args.command == "run":
+        return discover.run()
     return globals()[args.command]()
 
 

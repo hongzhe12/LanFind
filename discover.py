@@ -8,6 +8,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -15,10 +16,27 @@ from pathlib import Path
 
 GROUP = "224.0.0.167"
 PORT = 53317
-IDENTITY_FILE = Path("/var/db/mote-identity.json")
-LEGACY_IDENTITY_FILE = Path("/var/db/lanfind-identity.json")
-LEGACY_FINGERPRINT_FILE = Path("/var/db/lanfind-fingerprint")
-HOSTS_FILE = Path("/etc/hosts")
+IS_WINDOWS = sys.platform == "win32"
+
+if IS_WINDOWS:
+    PROGRAM_DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    IDENTITY_FILE = PROGRAM_DATA / "Mote" / "identity.json"
+    LEGACY_IDENTITY_FILE = PROGRAM_DATA / "Mote" / "lanfind-identity.json"
+    LEGACY_FINGERPRINT_FILE = (
+        Path(os.environ.get("SystemDrive", "C:")) / "var" / "db" / "lanfind-fingerprint"
+    )
+    HOSTS_FILE = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32"
+        / "drivers"
+        / "etc"
+        / "hosts"
+    )
+else:
+    IDENTITY_FILE = Path("/var/db/mote-identity.json")
+    LEGACY_IDENTITY_FILE = Path("/var/db/lanfind-identity.json")
+    LEGACY_FINGERPRINT_FILE = Path("/var/db/lanfind-fingerprint")
+    HOSTS_FILE = Path("/etc/hosts")
 BLOCK_BEGIN = "# BEGIN MOTE MANAGED"
 BLOCK_END = "# END MOTE MANAGED"
 LEGACY_BLOCK_BEGIN = "# BEGIN LAN-DISCOVERY MANAGED"
@@ -30,19 +48,22 @@ PERSISTED_PREFIX = "persisted:"
 
 def load_identity(name):
     if IDENTITY_FILE.exists():
-        identity = json.loads(IDENTITY_FILE.read_text())
+        identity = json.loads(IDENTITY_FILE.read_text(encoding="utf-8"))
         return identity["alias"], identity["fingerprint"]
 
     if LEGACY_IDENTITY_FILE.exists():
-        identity = json.loads(LEGACY_IDENTITY_FILE.read_text())
+        identity = json.loads(LEGACY_IDENTITY_FILE.read_text(encoding="utf-8"))
     else:
         fingerprint = (
-            LEGACY_FINGERPRINT_FILE.read_text().strip()
+            LEGACY_FINGERPRINT_FILE.read_text(encoding="utf-8").strip()
             if LEGACY_FINGERPRINT_FILE.exists()
             else str(uuid.uuid4())
         )
         identity = {"alias": name or platform.node(), "fingerprint": fingerprint}
-    IDENTITY_FILE.write_text(json.dumps(identity, ensure_ascii=False))
+    IDENTITY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    IDENTITY_FILE.write_text(
+        json.dumps(identity, ensure_ascii=False), encoding="utf-8"
+    )
     IDENTITY_FILE.chmod(0o644)
     return identity["alias"], identity["fingerprint"]
 
@@ -68,7 +89,7 @@ def render_hosts(devices):
 
 
 def load_hosts_devices():
-    content = HOSTS_FILE.read_text()
+    content = HOSTS_FILE.read_text(encoding="utf-8")
     match = re.search(
         rf"^{re.escape(BLOCK_BEGIN)}\s*$(.*?)^{re.escape(BLOCK_END)}\s*$",
         content,
@@ -131,6 +152,13 @@ def update_device(devices, ip, alias, fingerprint):
 
 
 def flush_dns_cache():
+    if IS_WINDOWS:
+        subprocess.run(
+            ["ipconfig", "/flushdns"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
     subprocess.run(
         ["dscacheutil", "-flushcache"],
         stdout=subprocess.DEVNULL,
@@ -143,6 +171,14 @@ def flush_dns_cache():
     )
 
 
+def is_admin():
+    if IS_WINDOWS:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    return os.geteuid() == 0
+
+
 def local_ip():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect(("223.5.5.5", 80))
@@ -150,7 +186,7 @@ def local_ip():
 
 
 def sync_hosts(devices):
-    content = HOSTS_FILE.read_text()
+    content = HOSTS_FILE.read_text(encoding="utf-8")
     begins = (BLOCK_BEGIN, LEGACY_BLOCK_BEGIN)
     ends = (BLOCK_END, LEGACY_BLOCK_END)
     begin_count = sum(
@@ -184,11 +220,12 @@ def sync_hosts(devices):
         prefix=".mote-hosts.", dir=str(HOSTS_FILE.parent)
     )
     try:
-        with os.fdopen(fd, "w") as temp_file:
+        with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
             temp_file.write(updated)
             temp_file.flush()
             os.fsync(temp_file.fileno())
-        os.chown(temp_name, original.st_uid, original.st_gid)
+        if not IS_WINDOWS:
+            os.chown(temp_name, original.st_uid, original.st_gid)
         os.chmod(temp_name, stat.S_IMODE(original.st_mode))
         os.replace(temp_name, HOSTS_FILE)
     finally:
@@ -202,8 +239,8 @@ def stop(signum, frame):
 
 
 def run(name=None):
-    if os.geteuid() != 0:
-        raise SystemExit("请使用 sudo 运行")
+    if not is_admin():
+        raise SystemExit("请以管理员身份运行")
 
     name = name or platform.node()
     alias, fingerprint = load_identity(name)
